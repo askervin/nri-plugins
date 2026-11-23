@@ -1,0 +1,209 @@
+// Copyright The NRI Plugins Authors. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package kernel_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/containers/nri-plugins/pkg/cxl/kernel"
+)
+
+// TestListingUnreadable checks that a directory that cannot be listed is an
+// error, and not an empty directory.
+func TestListingUnreadable(t *testing.T) {
+	t.Run("CXL devices", func(t *testing.T) {
+		f, k := stackNode(t)
+		makeLoop(t, f.P("bus/cxl/devices"))
+		if _, err := k.FindMemdev(serial0); err == nil || errors.Is(err, kernel.ErrNotFound) {
+			t.Fatalf("FindMemdev: %v", err)
+		}
+		if a, err := k.RegionsAbove("mem0"); err == nil || a != nil {
+			t.Fatalf("RegionsAbove %v %v", a, err)
+		}
+		if s := observe(t, k); len(s.Errors) == 0 {
+			t.Fatalf("no errors in the observation: %+v", s)
+		}
+	})
+	t.Run("block devices", func(t *testing.T) {
+		f, k := newNode(t)
+		noErr(t, os.MkdirAll(f.P("class"), 0o755))
+		makeLoop(t, f.P("class/block"))
+		dev := f.DevRoot() + "/pmem0"
+		h, err := k.Holder(dev)
+		wantErr(t, err, nil, "the loop devices")
+		if h != "" {
+			t.Fatalf("holder %q", h)
+		}
+		_, err = k.ObserveTopology(context.Background())
+		noErr(t, err)
+	})
+}
+
+// TestFindMemdevSerialUnreadable checks that a memdev whose serial cannot be
+// read makes FindMemdev unable to tell that a serial is absent. The other
+// memdevs are still found.
+func TestFindMemdevSerialUnreadable(t *testing.T) {
+	f, k := stackNode(t)
+	makeUnreadable(t, f, "bus/cxl/devices/mem0/serial")
+	_, err := k.FindMemdev(serial0)
+	wantErr(t, err, nil, "mem0: serial")
+	if errors.Is(err, kernel.ErrNotFound) {
+		t.Fatalf("FindMemdev: %v", err)
+	}
+	name, err := k.FindMemdev(serial1)
+	noErr(t, err)
+	if name != "mem1" {
+		t.Fatalf("FindMemdev: %q", name)
+	}
+}
+
+// TestLookupUnreadable checks that an object that cannot be looked up is not
+// taken as missing, so that it is not released or forgotten.
+func TestLookupUnreadable(t *testing.T) {
+	ctx := context.Background()
+	t.Run("region", func(t *testing.T) {
+		f, k := newNode(t)
+		r := createRegion(t, k, "mem0", kernel.RegionRAM, 0)
+		makeLoop(t, f.P("bus/cxl/devices/"+r))
+		before := f.Commands()
+		if err := k.DestroyRegion(ctx, r); err == nil {
+			t.Fatal("DestroyRegion: no error")
+		}
+		if err := k.DeleteHollowRegion(r); err == nil {
+			t.Fatal("DeleteHollowRegion: no error")
+		}
+		if err := k.EnableRegion(ctx, r); err == nil || errors.Is(err, kernel.ErrNotFound) {
+			t.Fatalf("EnableRegion: %v", err)
+		}
+		if _, err := k.Region(r); errors.Is(err, kernel.ErrNotFound) {
+			t.Fatalf("Region: %v", err)
+		}
+		if f.Commands() != before {
+			t.Fatalf("commands:\n%s", f.CommandsSince(before))
+		}
+		_, err := k.ObserveTopology(ctx)
+		wantErr(t, err, nil, r)
+	})
+	t.Run("dax device", func(t *testing.T) {
+		f, k := newNode(t)
+		r := createRegion(t, k, "mem0", kernel.RegionRAM, 0)
+		dax, err := k.WaitDaxRegion(ctxTimeout(t, time.Minute), r)
+		noErr(t, err)
+		makeLoop(t, f.P("bus/dax/devices/"+dax))
+		if _, err := k.DaxDevice(dax); err == nil || errors.Is(err, kernel.ErrNotFound) {
+			t.Fatalf("DaxDevice: %v", err)
+		}
+	})
+	t.Run("dax driver", func(t *testing.T) {
+		f, k := newNode(t)
+		r := createRegion(t, k, "mem0", kernel.RegionRAM, 0)
+		dax, err := k.WaitDaxRegion(ctxTimeout(t, time.Minute), r)
+		noErr(t, err)
+		// a file that is no link cannot be read as one
+		driver := f.P("bus/dax/devices/" + dax + "/driver")
+		noErr(t, os.Remove(driver))
+		noErr(t, os.WriteFile(driver, nil, 0o644))
+		wantErr(t, k.UnbindDax(ctx, dax), nil, "unbind "+dax)
+		_, err = k.DaxDevice(dax)
+		wantErr(t, err, nil, dax+": driver")
+	})
+	t.Run("dax driver after the unbind", func(t *testing.T) {
+		f, k := newNode(t)
+		r := createRegion(t, k, "mem0", kernel.RegionRAM, 0)
+		dax, err := k.WaitDaxRegion(ctxTimeout(t, time.Minute), r)
+		noErr(t, err)
+		driver := f.P("bus/dax/devices/" + dax + "/driver")
+		f.After("write bus/dax/drivers/"+k.DaxDriver(dax)+"/unbind", func() {
+			_ = os.Remove(driver)
+			noErr(t, os.WriteFile(driver, nil, 0o644))
+		})
+		wantErr(t, k.UnbindDax(ctx, dax), nil, "unbind "+dax)
+	})
+	t.Run("memdev driver", func(t *testing.T) {
+		f, k := newNode(t)
+		makeLoop(t, f.P("bus/cxl/devices/mem0/driver"))
+		wantErr(t, k.DisableMemdev(ctx, "mem0"), nil, "mem0/driver")
+		_, err := k.ObserveTopology(ctx)
+		wantErr(t, err, nil, "mem0/driver")
+	})
+	t.Run("memory block", func(t *testing.T) {
+		f, k := newNode(t)
+		r := createRegion(t, k, "mem0", kernel.RegionRAM, 0)
+		noErr(t, k.WaitRegionBlocks(ctxTimeout(t, time.Minute), r))
+		blocks, err := k.RegionBlocks(r)
+		noErr(t, err)
+		makeLoop(t, f.P(fmt.Sprintf("devices/system/memory/memory%d/state", blocks[0])))
+		got, err := k.RegionBlocks(r)
+		noErr(t, err)
+		if !slices.Equal(got, blocks) {
+			t.Fatalf("blocks %v, want %v", got, blocks)
+		}
+		before := f.Commands()
+		if err := k.DestroyRegion(ctx, r); err == nil || f.Commands() != before {
+			t.Fatalf("DestroyRegion: %v\n%s", err, f.CommandsSince(before))
+		}
+	})
+	t.Run("memory zone", func(t *testing.T) {
+		f, k := newNode(t)
+		r := createRegion(t, k, "mem0", kernel.RegionRAM, 0)
+		noErr(t, k.WaitRegionBlocks(ctxTimeout(t, time.Minute), r))
+		blocks, err := k.RegionBlocks(r)
+		noErr(t, err)
+		noErr(t, k.OnlineBlocks(blocks, true))
+		makeLoop(t, f.P(fmt.Sprintf("devices/system/memory/memory%d/valid_zones", blocks[0])))
+		wantErr(t, k.OnlineBlocks(blocks, true), nil, "cannot tell its zone")
+	})
+}
+
+// failingRdevice is a Sys whose LoopRdevice does not find the node of the
+// loop device, after it has run before.
+type failingRdevice struct {
+	kernel.Sys
+	before func()
+}
+
+func (s failingRdevice) LoopRdevice(string) (uint64, error) {
+	s.before()
+	return 0, fs.ErrNotExist
+}
+
+// TestLoopBackingUnreadable checks that a loop device whose backing cannot be
+// read again is not taken as gone.
+func TestLoopBackingUnreadable(t *testing.T) {
+	f, k, dev := fsdaxNode(t)
+	loop, err := k.ConfigureLoop(dev, false)
+	noErr(t, err)
+	t.Cleanup(func() { _ = loop.Close() })
+	backing := f.P("block/loop0/loop/backing_file")
+	content, err := os.ReadFile(backing)
+	noErr(t, err)
+	k.Sys = failingRdevice{Sys: k.Sys, before: func() {
+		noErr(t, os.Remove(backing))
+		noErr(t, os.Mkdir(backing, 0o755))
+	}}
+	t.Cleanup(func() {
+		_ = os.Remove(backing)
+		_ = os.WriteFile(backing, content, 0o644)
+	})
+	_, err = k.LoopBackingFile("loop0")
+	wantErr(t, err, nil, "the block device of the backing file")
+}
