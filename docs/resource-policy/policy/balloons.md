@@ -76,6 +76,10 @@ The balloons policy integrates into the Kubernetes stack as an NRI
    NodeResourceTopology CRs for scheduler integration and for
    cluster-wide inspection of containers CPU affinity.
 
+5. **In-Place Pod Resize**: Follows changes of the CPU requests of
+   running containers. See [Resizing Containers In
+   Place](#resizing-containers-in-place).
+
 The policy evaluates each container when it starts, assigns it to an
 appropriate balloon based on configuration rules, and sets its CPU and
 memory affinity accordingly.
@@ -432,6 +436,86 @@ balloonTypes:
   preferNewBalloons: true
 ```
 
+#### Resizing Containers In Place
+
+Kubernetes can change the CPU and memory resources of a running
+container without restarting it, through the resize subresource of its
+pod ([in-place pod
+resize](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/)).
+Before the container runtime applies a new CPU request, it asks the
+policy. The policy takes the first of these steps that works:
+
+1. **Fit**: The balloon of the container has enough CPUs for the new
+   request. Nothing changes.
+2. **Resize**: The balloon inflates, within its `maxCPUs` and the free
+   CPUs, or deflates when the request shrinks. All containers stay in
+   the balloon, and all of them get the new CPUs of the balloon.
+3. **Move**: Only the resized container moves, to another balloon of
+   its balloon type. The policy chooses the balloon as it chooses one
+   for a new container, and the CPUs which the container leaves behind
+   are available for it. The balloon which the container leaves can
+   deflate, and the balloon which it joins can inflate, which changes
+   the CPUs of the other containers in them as well.
+4. **Refuse**: No balloon can take the container with its new request.
+   The policy refuses the resize, and nothing changes: the container
+   keeps running with its old CPU request, limit and CPUs.
+
+A refused resize stays in progress:
+- The pod has the condition `PodResizeInProgress` with the reason
+  `Error`, and the message of the policy tells why the resize failed.
+- The kubelet retries the resize periodically. The resize completes by
+  itself when the container fits, for instance after other containers
+  of the balloon type shrink or stop.
+- To cancel the resize, change the resources of the container back to
+  what they were.
+
+```sh
+# List the pods with a refused resize.
+kubectl get pods -A -o json | jq -r '.items[]
+  | select(any(.status.conditions[]?; .type == "PodResizeInProgress" and .reason == "Error"))
+  | .metadata.namespace + "/" + .metadata.name'
+# Show why the resize of a pod was refused.
+kubectl get pod POD -o jsonpath='{.status.conditions[?(@.type=="PodResizeInProgress")].message}'
+```
+
+The policy does not evict pods to make room for a resize. Controllers
+which know pod priorities and disruption budgets can do that. For
+instance, the Vertical Pod Autoscaler in `InPlaceOrRecreate` mode
+recreates a pod whose resize stays in progress.
+
+Example: two containers of 1 CPU share a balloon of the type `fixed4`.
+
+```yaml
+balloonTypes:
+- name: fixed4
+  minCPUs: 4
+  maxCPUs: 4
+```
+
+- When one container grows to 2 CPUs, it fits in the balloon, and
+  nothing changes.
+- When it grows to 4 CPUs, it does not fit next to the other container.
+  It moves to a new `fixed4` balloon, and the other container keeps its
+  CPUs.
+- When it grows to 5 CPUs, no `fixed4` balloon can take it, and the
+  resize is refused.
+
+**Limitations:**
+- The policy follows changes of CPU requests only. When the memory
+  limit of a container changes, the container keeps its memory nodes.
+- A container with the resize policy `RestartContainer` for CPU restarts
+  with its new resources. The policy assigns the new container to a
+  balloon like any new container, and creating it fails if it does not
+  fit.
+- While the policy is not running, the runtime resizes containers
+  without the policy. The policy assigns the containers to balloons with
+  their new sizes when it starts.
+- When the policy refuses the resize of one container of a pod, the
+  kubelet waits with growing the other containers of the pod until the
+  refused resize succeeds.
+- Containers which have no CPU request of their own, but get CPUs from
+  the pod-level resources of their pod, count as zero CPUs.
+
 ### CPUs-to-Balloon Selection
 
 These options control which CPUs are selected when creating or
@@ -670,6 +754,10 @@ balloonTypes:
 - Maximum number of CPUs in any balloon of this type.
 - Balloon will not inflate beyond this limit. The policy has to create
   a new balloon instead.
+- When a container grows in place beyond the room which this limit
+  leaves in its balloon, the container moves to another balloon, or
+  the resize is refused. See [Resizing Containers In
+  Place](#resizing-containers-in-place).
 - Set to -1 to prevent containers matching this balloon from running
   on the node (see cookbook).
 
@@ -1995,6 +2083,26 @@ pinMemory: false
 kubectl delete pod -n kube-system nri-resource-policy-balloons-...
 kubectl logs -n kube-system nri-resource-policy-balloons-...
 ```
+
+**Issue**: In-place resize of a pod stays in progress
+
+**Solution**:
+- Read the message of the `PodResizeInProgress` condition of the pod.
+  If the policy refused the resize, the message contains `cannot resize
+  container`, and tells which balloon could not take the new CPU
+  request.
+  ```sh
+  kubectl get pod POD -o jsonpath='{.status.conditions[?(@.type=="PodResizeInProgress")].message}'
+  ```
+- Make room for the container: shrink or delete other containers of
+  its balloon type, raise `maxCPUs` or `maxBalloons` of the type, or
+  free CPUs from other balloons. The kubelet retries the resize, and the
+  resize completes when the container fits. Note that a change of the
+  balloon types makes the policy assign all containers to balloons
+  again.
+- Or cancel the resize by changing the resources of the container back
+  to what they were.
+- See [Resizing Containers In Place](#resizing-containers-in-place).
 
 **Issue**: System unresponsive or performance drop after
 configuration change
