@@ -100,6 +100,22 @@ type balloons struct {
 	memAllocator *libmem.Allocator            // memory allocator used by the policy
 	cpuClasses   *cpuclass.Handler            // CPU class handler (cpufreq + SST/PCT internals)
 	loadVirtDev  map[string]*loadClassVirtDev // map LoadClasses to virtual devices
+
+	// changes counts the changes of allocations, and refusedResizes are the
+	// in-place resizes of containers that were refused, by container ID. A
+	// resize is refused again without a new attempt as long as nothing has
+	// changed since it was refused, because the attempt would fail the same
+	// way. The kubelet repeats a refused resize every 10 to 15 seconds.
+	changes        uint64
+	refusedResizes map[string]refusedResize
+}
+
+// refusedResize is an in-place resize of a container which the policy
+// refused.
+type refusedResize struct {
+	request int    // the CPU request which was refused, in mCPU
+	changes uint64 // balloons.changes after the refusal
+	err     error  // the error of the refusal
 }
 
 // Balloon contains attributes of a balloon instance
@@ -291,6 +307,15 @@ func (p *balloons) AllocateResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
+	return p.allocateResources(c)
+}
+
+// allocateResources assigns a container to a balloon, which it inflates or
+// creates for the container if needed. It returns an error if no balloon can
+// take the container.
+func (p *balloons) allocateResources(c cache.Container) error {
+	p.changes++
+
 	if c.PreserveCpuResources() {
 		log.Infof("not handling resources of container %s, preserving CPUs %q and memory %q", c.PrettyName(), c.GetCpusetCpus(), c.GetCpusetMems())
 		return nil
@@ -348,6 +373,16 @@ func (p *balloons) ReleaseResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
+	return p.releaseResources(c)
+}
+
+// releaseResources removes a container from its balloon, which it deflates,
+// or frees if the container was the last one in it. It returns an error if
+// the balloon cannot be deflated.
+func (p *balloons) releaseResources(c cache.Container) error {
+	p.changes++
+	delete(p.refusedResizes, c.GetID())
+
 	log.Debugf("releasing container %s...", c.PrettyName())
 	if bln := p.balloonByContainer(c); bln != nil {
 		p.dismissContainer(c, bln)
@@ -376,7 +411,10 @@ func (p *balloons) ReleaseResources(c cache.Container) error {
 	return nil
 }
 
-// UpdateResources is a resource allocation update request for this policy.
+// UpdateResources makes room for the new CPU request of a container, which
+// its pending resource update has, in its balloon, in its resized balloon or
+// in another balloon, and returns an error if there is no room. A refused
+// update changes nothing.
 func (p *balloons) UpdateResources(c cache.Container) error {
 	irq.BlockWrites()
 	defer irq.UnblockWrites()
@@ -385,8 +423,278 @@ func (p *balloons) UpdateResources(c cache.Container) error {
 	defer p.commitCpuClasses()
 	defer p.applyIrqAffinities()
 
-	log.Debugf("(not) updating container %s...", c.PrettyName())
+	log.Debugf("updating container %s...", c.PrettyName())
+	bln := p.balloonByContainer(c)
+	if bln == nil {
+		log.Debugf("container %s is in no balloon, nothing to update", c.PrettyName())
+		return nil
+	}
+	oldReq := milliCpuRequest(c.GetResourceRequirements())
+	newReq := milliCpuRequest(effectiveRequirements(c))
+	if newReq == oldReq {
+		log.Debugf("CPU request of container %s does not change, nothing to update", c.PrettyName())
+		return nil
+	}
+
+	resize := fmt.Sprintf("in-place resize of container %s from %d to %d mCPU",
+		c.PrettyName(), oldReq, newReq)
+	// requestedMilliCpus sees the new request of the container. A balloon
+	// with containers has at least one CPU.
+	wanted := max(1, p.requestedMilliCpus(bln))
+	switch {
+	case newReq < oldReq:
+		if err := p.resizeBalloon(bln, wanted); err != nil {
+			log.Warnf("%s: failed to deflate balloon %s: %v", resize, bln.PrettyName(), err)
+		} else {
+			log.Infof("%s: shrinks in balloon %s", resize, bln)
+		}
+	case bln.AvailMilliCpus() >= wanted:
+		log.Infof("%s: fits in balloon %s", resize, bln)
+	default:
+		if err := p.growContainer(c, bln, resize, newReq, wanted); err != nil {
+			return err
+		}
+	}
+
+	p.changes++
+	delete(p.refusedResizes, c.GetID())
 	return nil
+}
+
+// growContainer makes room for the grown CPU request of a container: it
+// inflates the balloon of the container, or moves the container to another
+// balloon. If neither works, it restores the CPU assignment as it was before
+// and returns an error. It remembers the refusal, and returns the same error
+// again without a new attempt as long as nothing changes.
+//
+//   - c: the container, with the new CPU request newReq in mCPU
+//   - bln: the balloon of the container
+//   - resize: a description of the resize for log messages
+//   - wanted: the CPU requests of all containers in bln, in mCPU
+func (p *balloons) growContainer(c cache.Container, bln *Balloon, resize string, newReq, wanted int) error {
+	if r, ok := p.refusedResizes[c.GetID()]; ok && r.request == newReq && r.changes == p.changes {
+		log.Debugf("%s: refused again, nothing has changed since the last refusal", resize)
+		return r.err
+	}
+
+	snap := p.snapshotCpus()
+
+	// Inflate the balloon if it can grow enough.
+	if p.maxFreeMilliCpus(bln) >= 0 {
+		err := p.resizeBalloon(bln, wanted)
+		if err == nil && bln.AvailMilliCpus() >= wanted {
+			log.Infof("%s: inflated balloon %s", resize, bln)
+			return nil
+		}
+		log.Debugf("%s: failed to inflate balloon %s (error: %v)", resize, bln, err)
+		p.restoreCpus(snap, c, bln)
+	}
+
+	// Move the container. Releasing it first lets the allocation use the
+	// CPUs which its balloon gives up.
+	err := p.releaseResources(c)
+	if err == nil {
+		err = p.allocateResources(c)
+	}
+	if err == nil {
+		switch nb := p.balloonByContainer(c); {
+		case nb == nil:
+			err = balloonsError("container %s was not assigned to any balloon", c.PrettyName())
+		case p.freeMilliCpus(nb) < 0:
+			// An empty balloon takes a container without a capacity check.
+			// Leaving the container there would oversubscribe the balloon.
+			err = balloonsError("balloon %s is too small", nb.PrettyName())
+			if relErr := p.releaseResources(c); relErr != nil {
+				log.Warnf("%s: failed to release it from balloon %s: %v", resize, nb.PrettyName(), relErr)
+			}
+		default:
+			log.Infof("%s: moved from balloon %s to %s", resize, bln.PrettyName(), nb)
+			return nil
+		}
+	}
+
+	p.restoreCpus(snap, c, bln)
+	log.Warnf("%s: refused, it does not fit in balloon %s and no other balloon can take it: %v",
+		resize, bln, err)
+	err = balloonsError("cannot resize container %s from %d to %d mCPU: it does not fit in balloon %s and no other balloon can take it: %w",
+		c.PrettyName(), milliCpuRequest(c.GetResourceRequirements()), newReq, bln.PrettyName(), err)
+	p.refusedResizes[c.GetID()] = refusedResize{request: newReq, changes: p.changes, err: err}
+	return err
+}
+
+// cpuAssignment is a snapshot of the CPU assignment of the policy: the
+// balloons and the free CPUs, and what changes when CPUs move between them.
+// It has the memory zones of the containers in balloons, too. A memory zone
+// grows with the balloon of its container but does not shrink with it, so
+// the zone of a container which a failed attempt pinned to more CPUs, or
+// whose memory it allocated again, is not what it was.
+type cpuAssignment struct {
+	balloons []*Balloon
+	freeCpus cpuset.CPUSet
+	saved    map[*Balloon]*balloonCpus  // every balloon and component balloon
+	changes  uint64                     // balloons.changes
+	memZones map[string]libmem.NodeMask // by container ID
+}
+
+// balloonCpus is what a snapshot of the CPU assignment keeps of a balloon.
+// The shared idle CPUs depend on the history of the balloon, so they cannot
+// be computed from the free CPUs again. Releasing a container removes its
+// device hints from the allocator options.
+type balloonCpus struct {
+	cpus           cpuset.CPUSet
+	sharedIdleCpus cpuset.CPUSet
+	mems           idset.IDSet
+	allocOpts      *cpuTreeAllocatorOptions // nil for a composite balloon
+}
+
+// snapshotCpus returns a snapshot of the CPU assignment of the policy.
+func (p *balloons) snapshotCpus() *cpuAssignment {
+	snap := &cpuAssignment{
+		balloons: slices.Clone(p.balloons),
+		freeCpus: p.freeCpus.Clone(),
+		saved:    map[*Balloon]*balloonCpus{},
+		changes:  p.changes,
+		memZones: map[string]libmem.NodeMask{},
+	}
+	var save func(*Balloon)
+	save = func(bln *Balloon) {
+		s := &balloonCpus{
+			cpus:           bln.Cpus.Clone(),
+			sharedIdleCpus: bln.SharedIdleCpus.Clone(),
+			mems:           bln.Mems.Clone(),
+		}
+		if bln.cpuTreeAlloc != nil {
+			s.allocOpts = copyAllocatorOptions(&bln.cpuTreeAlloc.options)
+		}
+		snap.saved[bln] = s
+		for _, id := range bln.ContainerIDs() {
+			if zone, ok := p.memAllocator.AssignedZone(id); ok {
+				snap.memZones[id] = zone
+			}
+		}
+		for _, comp := range bln.components {
+			save(comp)
+		}
+	}
+	for _, bln := range p.balloons {
+		save(bln)
+	}
+	return snap
+}
+
+// differs returns true if the CPUs or the shared idle CPUs of a balloon or
+// of any of its component balloons differ from those of the snapshot.
+func (snap *cpuAssignment) differs(bln *Balloon) bool {
+	s := snap.saved[bln]
+	if !bln.Cpus.Equals(s.cpus) || !bln.SharedIdleCpus.Equals(s.sharedIdleCpus) {
+		return true
+	}
+	return slices.ContainsFunc(bln.components, snap.differs)
+}
+
+// restoreCpus restores the CPU assignment of a snapshot after a failed
+// attempt to resize container c of balloon bln. It gives the CPUs back their
+// CPU classes, puts c back into bln, pins again the containers of the
+// balloons whose CPUs changed, and gives the containers their memory zones
+// back. The balloons, their CPUs, shared idle CPUs and containers, the free
+// CPUs and the memory nodes of the containers are those of the snapshot
+// afterwards. So is the count of changes, which lets a remembered refusal of
+// another container stay valid.
+func (p *balloons) restoreCpus(snap *cpuAssignment, c cache.Container, bln *Balloon) {
+	// Deleting a balloon leaves its CPUs as they are, so a balloon which
+	// is no longer in the list has changed whatever its CPUs are.
+	changed := []*Balloon{}
+	for _, b := range snap.balloons {
+		if !slices.Contains(p.balloons, b) || snap.differs(b) {
+			changed = append(changed, b)
+		}
+	}
+	// The CPUs of the changed balloons and of the balloons which the
+	// attempt created get the idle class first, then the restored CPUs of
+	// the changed balloons their own class.
+	for _, b := range changed {
+		p.forgetCpuClass(b)
+	}
+	for _, b := range p.balloons {
+		if _, ok := snap.saved[b]; !ok {
+			log.Debugf("dropping balloon %s, which the failed resize created", b)
+			p.forgetCpuClass(b)
+		}
+	}
+
+	p.balloons = slices.Clone(snap.balloons)
+	p.freeCpus = snap.freeCpus
+	for b, s := range snap.saved {
+		b.Cpus = s.cpus
+		b.SharedIdleCpus = s.sharedIdleCpus
+		b.Mems = s.mems
+		if s.allocOpts != nil {
+			restoreAllocatorOptions(&b.cpuTreeAlloc.options, s.allocOpts)
+		}
+	}
+	for _, b := range changed {
+		if err := p.useCpuClass(b); err != nil {
+			log.Warnf("failed to apply CPU class to balloon %s: %v", b.PrettyName(), err)
+		}
+	}
+
+	if !slices.Contains(bln.PodIDs[c.GetPodID()], c.GetID()) {
+		p.assignContainer(c, bln)
+	}
+	p.updatePinning(changed...)
+	for _, b := range p.balloons {
+		for _, id := range b.ContainerIDs() {
+			if ctr, ok := p.cch.LookupContainer(id); ok {
+				p.restoreMemZone(ctr, b, snap.memZones[id])
+			}
+		}
+	}
+	p.changes = snap.changes
+}
+
+// restoreMemZone gives container c of balloon bln the memory zone it had
+// before, if it had one and the zone changed. A zone cannot shrink, and an
+// expansion cannot always give the old zone back, so the memory of c is
+// allocated once more with the old zone as its affinity.
+func (p *balloons) restoreMemZone(c cache.Container, bln *Balloon, old libmem.NodeMask) {
+	zone, ok := p.memAllocator.AssignedZone(c.GetID())
+	if old == 0 || !ok || zone == old {
+		return
+	}
+	cpus, err := cpuset.Parse(c.GetCpusetCpus())
+	if err != nil {
+		log.Warnf("failed to restore memory nodes %s of container %s: %v", old.MemsetString(), c.PrettyName(), err)
+		return
+	}
+	if err := p.memAllocator.Release(c.GetID()); err != nil {
+		log.Warnf("failed to restore memory nodes %s of container %s: %v", old.MemsetString(), c.PrettyName(), err)
+		return
+	}
+	p.pinCpuMem(c, cpus, idset.NewIDSet(old.Slice()...), bln.memTypeMask, bln.Def.PinMemory)
+}
+
+// copyAllocatorOptions returns a copy of CPU tree allocator options, with
+// copies of the lists and maps which resizing a balloon or releasing a
+// container changes in place.
+func copyAllocatorOptions(opts *cpuTreeAllocatorOptions) *cpuTreeAllocatorOptions {
+	c := *opts
+	c.preferCloseToDevices = slices.Clone(opts.preferCloseToDevices)
+	c.preferFarFromDevices = slices.Clone(opts.preferFarFromDevices)
+	c.virtDevCpusets = maps.Clone(opts.virtDevCpusets)
+	return &c
+}
+
+// restoreAllocatorOptions sets CPU tree allocator options to copies of saved
+// ones. The map of virtual device CPUs keeps its identity, because the
+// allocator of a balloon caches CPUs close to devices in the same map.
+func restoreAllocatorOptions(opts, saved *cpuTreeAllocatorOptions) {
+	virtDevCpusets := opts.virtDevCpusets
+	*opts = *copyAllocatorOptions(saved)
+	if virtDevCpusets != nil {
+		clear(virtDevCpusets)
+		maps.Copy(virtDevCpusets, saved.virtDevCpusets)
+		opts.virtDevCpusets = virtDevCpusets
+	}
 }
 
 // ContainerStarted handles the start of a container.
@@ -790,16 +1098,31 @@ func (p *balloons) chooseBalloonDef(c cache.Container) (*BalloonDef, error) {
 	return p.defaultBalloonDef, nil
 }
 
+// effectiveRequirements returns the requirements of the pending resource
+// update of a container if it has one, else the requirements of the
+// container.
+func effectiveRequirements(c cache.Container) corev1.ResourceRequirements {
+	if res, ok := c.GetResourceUpdates(); ok {
+		return res
+	}
+	return c.GetResourceRequirements()
+}
+
+// milliCpuRequest returns the CPU request of resource requirements in mCPU.
+func milliCpuRequest(res corev1.ResourceRequirements) int {
+	reqCpu, ok := res.Requests[corev1.ResourceCPU]
+	if !ok {
+		return 0
+	}
+	return int(reqCpu.MilliValue())
+}
+
 func (p *balloons) containerRequestedMilliCpus(contID string) int {
 	cont, ok := p.cch.LookupContainer(contID)
 	if !ok {
 		return 0
 	}
-	reqCpu, ok := cont.GetResourceRequirements().Requests[corev1.ResourceCPU]
-	if !ok {
-		return 0
-	}
-	return int(reqCpu.MilliValue())
+	return milliCpuRequest(effectiveRequirements(cont))
 }
 
 func (p *balloons) containerLimitedMilliCpus(contID string) int {
@@ -807,11 +1130,11 @@ func (p *balloons) containerLimitedMilliCpus(contID string) int {
 	if !ok {
 		return 0
 	}
-	reqCpu, ok := cont.GetResourceRequirements().Limits[corev1.ResourceCPU]
+	limCpu, ok := effectiveRequirements(cont).Limits[corev1.ResourceCPU]
 	if !ok {
 		return 0
 	}
-	return int(reqCpu.MilliValue())
+	return int(limCpu.MilliValue())
 }
 
 // requestedMilliCpus sums up and returns CPU requests of all
@@ -1658,6 +1981,8 @@ func (p *balloons) Reconfigure(newCfg any) error {
 			log.Infof("no configuration changes")
 		} else {
 			log.Infof("configuration changes only on CPU classes")
+			// CPU classes guide the choice of CPUs for balloons.
+			p.changes++
 			// Update CPUClasses definitions.
 			p.bpoptions.CPUClasses = newBalloonsOptions.CPUClasses
 			p.bpoptions.IdleCpuClass = newBalloonsOptions.IdleCpuClass
@@ -1969,6 +2294,8 @@ func (p *balloons) setConfig(bpoptions *BalloonsOptions) error {
 	p.balloons = []*Balloon{}
 	p.freeCpus = p.allowed.Clone()
 	p.bpoptions = bpoptions
+	p.changes++
+	p.refusedResizes = map[string]refusedResize{}
 
 	// Create new memory allocator to clear any allocations with previous configuration.
 	// Other allocators are stateless in that respect.
@@ -2763,7 +3090,11 @@ func (p *balloons) assignContainer(c cache.Container, bln *Balloon) {
 	bln.PodIDs[podID] = append(bln.PodIDs[podID], c.GetID())
 	bln.updateGroups(c, 1)
 	p.updatePinning(bln)
-	p.applyProcessProperties(c, bln)
+	// The runtime takes scheduling parameters only when it creates a
+	// container. A container which moves to another balloon keeps them.
+	if c.GetState() == cache.ContainerStateCreating {
+		p.applyProcessProperties(c, bln)
+	}
 }
 
 // dismissContainer removes a container from a balloon
@@ -2887,10 +3218,7 @@ func parseIDSet(mems string) (idset.IDSet, error) {
 }
 
 func getMemoryLimit(c cache.Container) int64 {
-	res, ok := c.GetResourceUpdates()
-	if !ok {
-		res = c.GetResourceRequirements()
-	}
+	res := effectiveRequirements(c)
 
 	if limit, ok := res.Limits[corev1.ResourceMemory]; ok {
 		return limit.Value()
