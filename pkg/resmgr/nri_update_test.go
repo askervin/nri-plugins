@@ -32,6 +32,15 @@ type updatePolicy struct {
 	updates int
 	err     error
 	shares  int64
+	synced  []int64
+}
+
+// Sync records the CPU requests of the containers the policy allocates.
+func (p *updatePolicy) Sync(add, _ []cache.Container) error {
+	for _, c := range add {
+		p.synced = append(p.synced, requestOf(c))
+	}
+	return nil
 }
 
 func (p *updatePolicy) UpdateResources(c cache.Container) error {
@@ -66,6 +75,7 @@ func newUpdateTest(t *testing.T) (*resmgr, *updatePolicy, cache.Container) {
 	m, _ := newTestUpdate(t, &testStub{})
 	pol := &updatePolicy{}
 	m.policy = pol
+	m.nri.byname = map[string]cache.Container{}
 	m.cache.DeleteContainer("test-container")
 
 	res := guaranteedResources(1000)
@@ -214,5 +224,28 @@ func TestUpdateContainerRepeatsValuesOfThePolicy(t *testing.T) {
 	}
 	if got := updateOf(t, updates, c).GetLinux().GetResources().GetCpu().GetShares().GetValue(); got != 512 {
 		t.Errorf("reply to the repetition has CPU shares %d, want 512 of the policy", got)
+	}
+}
+
+func TestSynchronizeTakesResizeWhilePluginWasAway(t *testing.T) {
+	m, pol, c := newUpdateTest(t)
+
+	// The runtime resized the container to 2 CPUs while the plugin was not
+	// running, and keeps the cpuset of the policy.
+	res := guaranteedResources(2000)
+	res.Cpu.Cpus = "2-3"
+	_, err := m.nri.Synchronize(context.Background(), []*nriapi.PodSandbox{testPodSandbox()},
+		[]*nriapi.Container{{
+			Id:           c.GetID(),
+			PodSandboxId: c.GetPodID(),
+			Name:         c.GetName(),
+			State:        cache.ContainerStateRunning,
+			Linux:        &nriapi.LinuxContainer{Resources: res},
+		}})
+	if err != nil {
+		t.Fatalf("Synchronize failed: %v", err)
+	}
+	if len(pol.synced) != 1 || pol.synced[0] != 2000 {
+		t.Errorf("policy synchronized with CPU requests %v, want [2000]", pol.synced)
 	}
 }

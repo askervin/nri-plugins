@@ -1038,3 +1038,57 @@ func TestCacheRestoreCommitsSavedResourceUpdates(t *testing.T) {
 	_, ok = ctr.GetResourceUpdates()
 	require.False(t, ok, "a restored update is still pending")
 }
+
+// runtimeCtr returns the container as the runtime lists it at a
+// synchronization, with the given resources.
+func runtimeCtr(ctr cache.Container, res *nri.LinuxResources) *nri.Container {
+	return &nri.Container{
+		Id:           ctr.GetID(),
+		PodSandboxId: ctr.GetPodID(),
+		Name:         ctr.GetName(),
+		State:        cache.ContainerStateRunning,
+		Linux:        &nri.LinuxContainer{Resources: res},
+	}
+}
+
+func TestRefreshContainersTakesResourcesChangedWhileAway(t *testing.T) {
+	cch, ctr := makeResizeCtr(t, nil)
+
+	// The runtime keeps the cpuset of the policy.
+	res := guaranteedResources(2000)
+	res.Cpu.Cpus = "2-3"
+	cch.RefreshContainers([]*nri.Container{runtimeCtr(ctr, res)})
+
+	require.Equal(t, int64(2000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok := ctr.GetResourceUpdates()
+	require.False(t, ok, "a refresh left an update pending")
+	require.Equal(t, int64(2048), ctr.GetCPUShares())
+	require.Equal(t, int64(200000), ctr.GetCPUQuota())
+	require.Equal(t, "2-3", ctr.GetCpusetCpus())
+}
+
+func TestRefreshContainersKeepsUnchangedRequirements(t *testing.T) {
+	// The webhook annotates exact requirements, which the shares the
+	// kubelet gives for 200m estimate as 199m.
+	exact := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+	}
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(200)}
+	data, err := json.Marshal(map[string]any{
+		"containers": map[string]corev1.ResourceRequirements{nriCtr.GetName(): exact},
+	})
+	require.NoError(t, err)
+	nriPod.Annotations = map[string]string{cache.AnnotatedResourcesKey: string(data)}
+	cch, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	ctr := ctrs[0]
+
+	// A value the runtime does not report differs from nothing.
+	res := guaranteedResources(200)
+	res.Memory.Limit = nil
+	cch.RefreshContainers([]*nri.Container{runtimeCtr(ctr, res)})
+
+	require.Equal(t, exact, ctr.GetResourceRequirements())
+}

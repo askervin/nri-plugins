@@ -654,6 +654,62 @@ func (c *container) DropResourceUpdates() {
 	}
 }
 
+// refreshResources takes the CPU and memory values which the runtime has for
+// the container, and the requirements estimated from them, if the values
+// differ from the cached ones. The runtime can have applied an update of the
+// resources while we were not running. A value of 0 is one the runtime does
+// not report, which differs from nothing.
+func (c *container) refreshResources(r *nri.LinuxResources) {
+	cpu, mem := r.GetCpu(), r.GetMemory()
+	differs := func(runtime, cached int64) bool {
+		return runtime != 0 && runtime != cached
+	}
+	if !differs(int64(cpu.GetShares().GetValue()), c.GetCPUShares()) &&
+		!differs(cpu.GetQuota().GetValue(), c.GetCPUQuota()) &&
+		!differs(int64(cpu.GetPeriod().GetValue()), c.GetCPUPeriod()) &&
+		!differs(mem.GetLimit().GetValue(), c.GetMemoryLimit()) {
+		return
+	}
+
+	before := fmt.Sprintf("CPU shares %d, quota %d, period %d, memory limit %d",
+		c.GetCPUShares(), c.GetCPUQuota(), c.GetCPUPeriod(), c.GetMemoryLimit())
+	c.SetResourceUpdates(&nri.LinuxResources{
+		Cpu: &nri.LinuxCPU{
+			Shares: nri.UInt64(cpu.GetShares()),
+			Quota:  nri.Int64(cpu.GetQuota()),
+			Period: nri.UInt64(cpu.GetPeriod()),
+		},
+		Memory: &nri.LinuxMemory{
+			Limit: nri.Int64(mem.GetLimit()),
+			Swap:  nri.Int64(mem.GetSwap()),
+		},
+	})
+	c.CommitResourceUpdates()
+
+	// An update which leaves the requirements as they are leaves the cached
+	// values as they are, too. These are the values the runtime has.
+	c.ensureLinuxResourcesCPU()
+	c.ensureLinuxResourcesMemory()
+	cached, cachedMem := c.Ctr.Linux.Resources.Cpu, c.Ctr.Linux.Resources.Memory
+	if v := cpu.GetShares(); v.GetValue() != 0 {
+		cached.Shares = nri.UInt64(v)
+	}
+	if v := cpu.GetQuota(); v.GetValue() != 0 {
+		cached.Quota = nri.Int64(v)
+	}
+	if v := cpu.GetPeriod(); v.GetValue() != 0 {
+		cached.Period = nri.UInt64(v)
+	}
+	if v := mem.GetLimit(); v.GetValue() != 0 {
+		cachedMem.Limit = nri.Int64(v)
+	}
+	if v := mem.GetSwap(); v.GetValue() != 0 {
+		cachedMem.Swap = nri.Int64(v)
+	}
+	log.Infof("%s: resources changed while we were not running, from %s to CPU shares %d, quota %d, period %d, memory limit %d",
+		c.PrettyName(), before, c.GetCPUShares(), c.GetCPUQuota(), c.GetCPUPeriod(), c.GetMemoryLimit())
+}
+
 func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.LinuxResources {
 	log.Debugf("merging resource update %+v with fallback/orig %+v", u, orig)
 
