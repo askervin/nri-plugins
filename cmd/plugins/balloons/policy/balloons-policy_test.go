@@ -285,3 +285,31 @@ config:
 	require.NotEmpty(t, cpu.GetCpus(), "the policy did not pin pod0c0 again")
 	require.Nil(t, cpu.GetShares(), "the policy set the CPU shares of pod0c0 when it pinned it again")
 }
+
+// TestNewBalloonTooSmallIsUndone checks that a new balloon which turns out
+// too small for a container gives its CPUs back as they were: free, and
+// shared as idle CPUs with the balloons which share them.
+func TestNewBalloonTooSmallIsUndone(t *testing.T) {
+	s := harness.NewScript(t, e2eishPlugin)
+	s.Launch(testTopology, testBaseConfig, `
+config:
+  balloonTypes:
+  - name: sharer
+    shareIdleCPUsInSame: system
+  - name: fixed2
+    minCPUs: 2
+    maxCPUs: 2
+`)
+	s.CreateGuaranteed(harness.PodSpec{CPU: "1", Annotations: map[string]string{balloonKey: "sharer"}})
+	before := s.CPUs("pod0c0")
+	require.Greater(t, len(before), 1, "pod0c0 does not share idle CPUs")
+
+	// A new fixed2 balloon takes 2 CPUs before it turns out too small.
+	s.CreateGuaranteed(harness.PodSpec{CPU: "3", Annotations: map[string]string{balloonKey: "fixed2"}})
+	require.NotContains(t, s.Harness().Running(), "pod1c0", "pod1c0 got CPUs although it does not fit")
+	require.Equal(t, before, s.CPUs("pod0c0"), "the failed allocation changed the shared idle CPUs")
+
+	// The CPUs are free: a balloon of all the free CPUs takes them.
+	s.CreateGuaranteed(harness.PodSpec{CPU: "14", Annotations: map[string]string{balloonKey: "sharer"}})
+	require.Len(t, s.CPUs("pod2c0"), 15)
+}

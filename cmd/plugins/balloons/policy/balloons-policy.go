@@ -1350,19 +1350,17 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 			}
 			return nil, nil
 		}
-		// newBln may already have CPUs allocated for it. If
-		// we notice that the new balloon fill method cannot
-		// be used after all, collect steps to undo() new
-		// balloon creation.
-		undoFuncs := []func(){}
+		// newBln may already have CPUs allocated for it
+		// (MinCPUs > 0), which other balloons no longer share
+		// as idle CPUs. If the new balloon fill method cannot
+		// be used after all, undo() gives the CPUs back to
+		// them, with the idle CPU class, and takes the new
+		// balloon out of the list of balloons if it is there.
 		undo := func() {
-			for _, undoFunc := range undoFuncs {
-				undoFunc()
-			}
+			freed := newBln.Cpus.Clone()
+			p.deleteBalloon(newBln)
+			p.updatePinning(p.shareIdleCpus(freed, cpuset.New())...)
 		}
-		undoFuncs = append(undoFuncs, func() {
-			p.freeCpus = p.freeCpus.Union(newBln.Cpus)
-		})
 		if newBln.MaxAvailMilliCpus(p.freeCpus) < reqMilliCpus {
 			// New balloon cannot be inflated to fit new
 			// container. Release its CPUs if already
@@ -1379,9 +1377,6 @@ func (p *balloons) fillableBalloonInstances(blnDef *BalloonDef, fm FillMethod, c
 		// Make the existence of the new balloon official by
 		// adding it to the balloons slice.
 		p.balloons = append(p.balloons, newBln)
-		undoFuncs = append(undoFuncs, func() {
-			p.balloons = p.balloons[:len(p.balloons)-1]
-		})
 		// If the new balloon already has CPUs, there is some
 		// housekeeping to do.
 		if newBln.Cpus.Size() > 0 {
