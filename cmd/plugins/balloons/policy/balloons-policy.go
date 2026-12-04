@@ -2789,13 +2789,11 @@ func (p *balloons) dismissContainer(c cache.Container, bln *Balloon) {
 
 // pinCpuMem pins container to CPUs and memory nodes if flagged
 func (p *balloons) pinCpuMem(c cache.Container, cpus cpuset.CPUSet, mems idset.IDSet, memTypeMask libmem.TypeMask, blnDefPinMemory *bool) {
+	// The kubelet sets the CPU shares of a container when it creates and
+	// resizes the container, so they are left alone here.
 	if p.bpoptions.PinCPU == nil || *p.bpoptions.PinCPU {
 		log.Debugf("  - pinning %s to cpuset: %s", c.PrettyName(), cpus)
 		c.SetCpusetCpus(cpus.String())
-		if reqCpu, ok := c.GetResourceRequirements().Requests[corev1.ResourceCPU]; ok {
-			mCpu := int(reqCpu.MilliValue())
-			c.SetCPUShares(int64(cache.MilliCPUToShares(int64(mCpu))))
-		}
 	}
 	// Start from policy-level PinMemory...
 	pinMemory := p.bpoptions.PinMemory == nil || *p.bpoptions.PinMemory
