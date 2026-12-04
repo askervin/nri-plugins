@@ -148,6 +148,10 @@ func (m *mockContainer) SetResourceUpdates(*nri.LinuxResources) bool {
 func (m *mockContainer) GetResourceUpdates() (v1.ResourceRequirements, bool) {
 	return v1.ResourceRequirements{}, false
 }
+func (m *mockContainer) CommitResourceUpdates() {
+}
+func (m *mockContainer) DropResourceUpdates() {
+}
 func (m *mockContainer) InsertMount(*cache.Mount) {
 	panic("unimplemented")
 }

@@ -644,11 +644,21 @@ func (p *nriPlugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, co
 	m.Lock()
 	defer m.Unlock()
 
+	m.cache.BlockSave()
+	defer func() {
+		if err := m.cache.UnblockSave(); err != nil {
+			nri.Errorf("failed to unblock cache save: %v", err)
+		}
+	}()
+
 	c, ok := m.cache.LookupContainer(container.Id)
 	if !ok {
 		return nil, nil
 	}
 
+	// The update is pending until the policy accepts it. A refused update
+	// leaves the container as it was, because the runtime then applies
+	// nothing.
 	if realUpdates := c.SetResourceUpdates(res); !realUpdates {
 		nri.Warnf("UpdateContainer with identical resources, short-circuiting it...")
 		if v := c.GetCPUShares(); v != 0 {
@@ -672,14 +682,27 @@ func (p *nriPlugin) UpdateContainer(ctx context.Context, pod *api.PodSandbox, co
 		if v := c.GetMemorySwap(); v != 0 {
 			c.SetMemorySwap(v)
 		}
+		c.CommitResourceUpdates()
 	} else {
 		old := c.GetResourceRequirements()
 		upd, _ := c.GetResourceUpdates()
 		nri.Warnf("UpdateContainer with real resource changes: %s -> %s",
 			old.String(), upd.String())
 		if err := m.policy.UpdateResources(c); err != nil {
+			c.DropResourceUpdates()
 			return nil, fmt.Errorf("failed to update resources: %w", err)
 		}
+		c.CommitResourceUpdates()
+		// The reply carries the cpuset of the container whether the policy
+		// changed it or not, so it never depends on how the runtime treats
+		// an update without one.
+		if v := c.GetCpusetCpus(); v != "" {
+			c.SetCpusetCpus(v)
+		}
+		if v := c.GetCpusetMems(); v != "" {
+			c.SetCpusetMems(v)
+		}
+		m.updateNodeResources()
 	}
 
 	return p.getPendingUpdates(nil), nil

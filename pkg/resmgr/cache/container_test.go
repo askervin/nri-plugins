@@ -27,6 +27,7 @@ import (
 	"github.com/containers/nri-plugins/pkg/utils"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	nri "github.com/containerd/nri/pkg/api"
 	"sigs.k8s.io/yaml"
@@ -861,4 +862,179 @@ func jsonEncode(t *testing.T, o any) string {
 	bytes, err := json.Marshal(o)
 	require.NoError(t, err)
 	return string(bytes)
+}
+
+// guaranteedResources are the resources the kubelet gives a guaranteed
+// container of milliCPU and 100M of memory, as an update carries them.
+func guaranteedResources(milliCPU int64) *nri.LinuxResources {
+	quota, period := cache.MilliCPUToQuota(milliCPU)
+	return &nri.LinuxResources{
+		Cpu: &nri.LinuxCPU{
+			Shares: nri.UInt64(cache.MilliCPUToShares(milliCPU)),
+			Quota:  nri.Int64(quota),
+			Period: nri.UInt64(period),
+		},
+		Memory: &nri.LinuxMemory{
+			Limit: nri.Int64(100 << 20),
+		},
+	}
+}
+
+// makeResizeCtr returns a cache with a guaranteed container of 1 CPU, which
+// a policy has pinned to CPUs 2-3, and the container. The pod has the given
+// annotations.
+func makeResizeCtr(t *testing.T, annotations map[string]string) (cache.Cache, cache.Container) {
+	t.Helper()
+
+	res := guaranteedResources(1000)
+	res.Cpu.Cpus = "2-3"
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"), WithPodAnnotations(annotations))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: res}
+
+	c, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	return c, ctrs[0]
+}
+
+func cpuRequest(t *testing.T, r corev1.ResourceRequirements) int64 {
+	t.Helper()
+	qty, ok := r.Requests[corev1.ResourceCPU]
+	require.True(t, ok, "no CPU request in %v", r)
+	return qty.MilliValue()
+}
+
+func TestContainerCommitResourceUpdates(t *testing.T) {
+	_, ctr := makeResizeCtr(t, nil)
+
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+	require.Equal(t, int64(1000), cpuRequest(t, ctr.GetResourceRequirements()),
+		"a pending update changed the requirements")
+	upd, ok := ctr.GetResourceUpdates()
+	require.True(t, ok)
+	require.Equal(t, int64(2000), cpuRequest(t, upd))
+	require.Equal(t, int64(2048), ctr.GetCPUShares())
+	require.Equal(t, int64(200000), ctr.GetCPUQuota())
+	require.Equal(t, "2-3", ctr.GetCpusetCpus(), "an update changed the cpuset")
+
+	ctr.CommitResourceUpdates()
+	require.Equal(t, int64(2000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok = ctr.GetResourceUpdates()
+	require.False(t, ok, "a committed update is still pending")
+	require.Equal(t, int64(2048), ctr.GetCPUShares())
+	require.Equal(t, int64(200000), ctr.GetCPUQuota())
+	require.Equal(t, int64(100000), ctr.GetCPUPeriod())
+	require.Equal(t, int64(100<<20), ctr.GetMemoryLimit())
+}
+
+func TestContainerDropResourceUpdates(t *testing.T) {
+	_, ctr := makeResizeCtr(t, nil)
+
+	res := guaranteedResources(2000)
+	res.Memory.Limit = nri.Int64(200 << 20)
+	require.True(t, ctr.SetResourceUpdates(res))
+	ctr.DropResourceUpdates()
+
+	require.Equal(t, int64(1000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok := ctr.GetResourceUpdates()
+	require.False(t, ok, "a dropped update is still pending")
+	require.Equal(t, int64(1024), ctr.GetCPUShares())
+	require.Equal(t, int64(100000), ctr.GetCPUQuota())
+	require.Equal(t, int64(100<<20), ctr.GetMemoryLimit())
+	require.Equal(t, "2-3", ctr.GetCpusetCpus())
+
+	// A refused update compares the same after the drop, so the retry of
+	// the same update reaches the policy again.
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+}
+
+func TestContainerSetResourceUpdatesDropsPendingUpdate(t *testing.T) {
+	_, ctr := makeResizeCtr(t, nil)
+
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+	require.False(t, ctr.SetResourceUpdates(guaranteedResources(1000)),
+		"an update was compared with the pending update, not with the requirements")
+	ctr.DropResourceUpdates()
+	require.Equal(t, int64(1024), ctr.GetCPUShares())
+	require.Equal(t, int64(100000), ctr.GetCPUQuota())
+}
+
+func TestContainerIdenticalUpdateKeepsRequirements(t *testing.T) {
+	// The annotated requirements have a request which no cgroup parameter
+	// gives, so an estimate cannot have it.
+	annotated := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:              resource.MustParse("1"),
+			corev1.ResourceMemory:           resource.MustParse("100Mi"),
+			corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("1"),
+			corev1.ResourceMemory: resource.MustParse("100Mi"),
+		},
+	}
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(1000)}
+	data, err := json.Marshal(map[string]any{
+		"containers": map[string]corev1.ResourceRequirements{nriCtr.GetName(): annotated},
+	})
+	require.NoError(t, err)
+	nriPod.Annotations = map[string]string{cache.AnnotatedResourcesKey: string(data)}
+	_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	ctr := ctrs[0]
+	require.Equal(t, annotated, ctr.GetResourceRequirements())
+
+	require.False(t, ctr.SetResourceUpdates(guaranteedResources(1000)))
+	ctr.CommitResourceUpdates()
+	require.Equal(t, annotated, ctr.GetResourceRequirements())
+}
+
+func TestContainerUnchangedUpdateKeepsExactRequirements(t *testing.T) {
+	// The shares the kubelet gives for 200m estimate as 199m.
+	exact := corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m")},
+	}
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(200)}
+	data, err := json.Marshal(map[string]any{
+		"containers": map[string]corev1.ResourceRequirements{nriCtr.GetName(): exact},
+	})
+	require.NoError(t, err)
+	nriPod.Annotations = map[string]string{cache.AnnotatedResourcesKey: string(data)}
+	_, _, ctrs := makePopulatedCache(t, []*nri.PodSandbox{nriPod}, []*nri.Container{nriCtr})
+	ctr := ctrs[0]
+
+	// The kubelet repeats an update, which changes no value of the
+	// container.
+	require.False(t, ctr.SetResourceUpdates(guaranteedResources(200)),
+		"an update which changes no value of the container changes its requirements")
+	ctr.CommitResourceUpdates()
+	require.Equal(t, exact, ctr.GetResourceRequirements())
+}
+
+func TestCacheRestoreCommitsSavedResourceUpdates(t *testing.T) {
+	dir := t.TempDir()
+	cch, err := cache.NewCache(cache.Options{CacheDir: dir})
+	require.NoError(t, err)
+
+	nriPod := makePod(WithCgroupParent("/kubepods/pod"))
+	nriCtr := makeCtr(WithCtrPodID(nriPod.GetId()), WithCtrState(cache.ContainerStateRunning))
+	nriCtr.Linux = &nri.LinuxContainer{Resources: guaranteedResources(1000)}
+	cch.InsertPod(nriPod, nil)
+	ctr, err := cch.InsertContainer(nriCtr)
+	require.NoError(t, err)
+
+	// An earlier version left the last update of a container pending.
+	require.True(t, ctr.SetResourceUpdates(guaranteedResources(2000)))
+	require.NoError(t, cch.Save())
+
+	cch, err = cache.NewCache(cache.Options{CacheDir: dir})
+	require.NoError(t, err)
+	ctr, ok := cch.LookupContainer(nriCtr.GetId())
+	require.True(t, ok)
+	require.Equal(t, int64(2000), cpuRequest(t, ctr.GetResourceRequirements()))
+	_, ok = ctr.GetResourceUpdates()
+	require.False(t, ok, "a restored update is still pending")
 }

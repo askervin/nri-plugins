@@ -268,18 +268,29 @@ type Container interface {
 	fmt.Stringer
 
 	// GetResourceRequirements returns the resource requirements for this container.
-	// The requirements are calculated from the containers cgroup parameters.
+	// The requirements are calculated from the containers cgroup parameters. A
+	// pending resource update changes them only once it is committed.
 	GetResourceRequirements() v1.ResourceRequirements
 
 	// GetPodResources gets container-specific resources acquired from podresourceapi.
 	GetPodResources() *podresapi.ContainerResources
 
-	// SetResourceUpdates sets updated resources for a container. Returns true if the
-	// resources were really updated.
+	// SetResourceUpdates sets the resources of an update which the runtime is
+	// about to apply as the pending update of the container, and returns true
+	// if the update changes the resource requirements. Until the update is
+	// committed or dropped, the CPU shares, quota and period and the memory
+	// limit and swap of the container are those of the update.
 	SetResourceUpdates(*nri.LinuxResources) bool
-	// GetResourceUpdates() returns any updated resource requirements for this container.
-	// The updates are calculated from the cgroups parameters in the resource update.
+	// GetResourceUpdates returns the resource requirements of the pending
+	// update, and false if there is none. They are calculated from the cgroup
+	// parameters of the update.
 	GetResourceUpdates() (v1.ResourceRequirements, bool)
+	// CommitResourceUpdates makes the requirements of the pending update the
+	// resource requirements of the container.
+	CommitResourceUpdates()
+	// DropResourceUpdates discards the pending update and gives the container
+	// back the CPU and memory values it had before the update.
+	DropResourceUpdates()
 
 	// InsertMount inserts a mount into the container.
 	InsertMount(*Mount)
@@ -398,10 +409,14 @@ type container struct {
 	cache *cache         // our cache of objects
 	Ctr   *nri.Container // container data from NRI
 
-	Requirements    v1.ResourceRequirements
-	PodResources    *podresapi.ContainerResources
-	ResourceUpdates *v1.ResourceRequirements
+	Requirements    v1.ResourceRequirements       // the requirements the container has now
+	PodResources    *podresapi.ContainerResources // resources from the pod resources API
+	ResourceUpdates *v1.ResourceRequirements      // pending update, nil if there is none
 	request         any
+
+	// beforeUpdate has the CPU and memory values of Ctr before the pending
+	// update, for dropping the update.
+	beforeUpdate *runtimeValues
 
 	Resources       *nri.LinuxResources
 	LinuxScheduler  *nri.LinuxScheduler
@@ -1261,6 +1276,12 @@ func (cch *cache) Restore(data []byte) error {
 	for _, c := range cch.Containers {
 		c.cache = cch
 		cch.Containers[c.GetID()] = c
+		// Earlier versions kept the last resource update of a container
+		// apart from its requirements.
+		if c.ResourceUpdates != nil {
+			log.Infof("%s: taking the saved resource update as its requirements", c.PrettyName())
+			c.CommitResourceUpdates()
+		}
 	}
 
 	return nil

@@ -564,35 +564,94 @@ func (c *container) GetPodResources() *podresapi.ContainerResources {
 	return pod.GetPodResources().GetContainer(c.GetName())
 }
 
+// runtimeValues are the CPU and memory values of a container which an update
+// of its resources changes.
+type runtimeValues struct {
+	shares, period     *nri.OptionalUInt64
+	quota, limit, swap *nri.OptionalInt64
+}
+
 func (c *container) SetResourceUpdates(r *nri.LinuxResources) bool {
+	c.DropResourceUpdates()
+
 	r = mergeNRIResources(r, c.Ctr.GetLinux().GetResources())
 	qosClass := c.GetQOSClass()
 	oomAdj := c.Ctr.GetLinux().GetOomScoreAdj().GetValue()
 	updated := estimateResourceRequirements(r, qosClass, oomAdj)
 
-	same := true
-	orig := c.Requirements
-	if c.ResourceUpdates != nil {
-		orig = *c.ResourceUpdates
-	}
-
-	for res, qty := range updated.Requests {
-		old, ok := orig.Requests[res]
-		if !ok || qty.Cmp(old) != 0 {
-			same = false
-			break
+	// An update which changes none of the cached values changes nothing,
+	// even if the estimate differs from exact requirements.
+	cpu, mem := c.Ctr.GetLinux().GetResources().GetCpu(), c.Ctr.GetLinux().GetResources().GetMemory()
+	same := r.Cpu.GetShares().GetValue() == cpu.GetShares().GetValue() &&
+		r.Cpu.GetQuota().GetValue() == cpu.GetQuota().GetValue() &&
+		r.Cpu.GetPeriod().GetValue() == cpu.GetPeriod().GetValue() &&
+		r.Memory.GetLimit().GetValue() == mem.GetLimit().GetValue() &&
+		r.Memory.GetSwap().GetValue() == mem.GetSwap().GetValue()
+	if !same {
+		same = true
+		for res, qty := range updated.Requests {
+			old, ok := c.Requirements.Requests[res]
+			if !ok || qty.Cmp(old) != 0 {
+				same = false
+				break
+			}
+		}
+		for res, qty := range updated.Limits {
+			old, ok := c.Requirements.Limits[res]
+			if !ok || qty.Cmp(old) != 0 {
+				same = false
+				break
+			}
 		}
 	}
-	for res, qty := range updated.Limits {
-		old, ok := orig.Limits[res]
-		if !ok || qty.Cmp(old) != 0 {
-			same = false
-			break
-		}
-	}
 
+	// Committing an update which changes nothing must not replace exact
+	// requirements, like the annotated ones, with an estimate of them. Nor
+	// must the update replace the cached values, which can be values the
+	// policy set.
+	if same {
+		c.ResourceUpdates = c.Requirements.DeepCopy()
+		return false
+	}
 	c.ResourceUpdates = &updated
-	return !same
+
+	// The cached values follow what the runtime applies, so that a later
+	// update is merged with, and an identical one repeats, these values.
+	c.ensureLinuxResourcesCPU()
+	c.ensureLinuxResourcesMemory()
+	cpu, mem = c.Ctr.Linux.Resources.Cpu, c.Ctr.Linux.Resources.Memory
+	c.beforeUpdate = &runtimeValues{
+		shares: cpu.Shares,
+		quota:  cpu.Quota,
+		period: cpu.Period,
+		limit:  mem.Limit,
+		swap:   mem.Swap,
+	}
+	cpu.Shares = nri.UInt64(r.Cpu.Shares)
+	cpu.Quota = nri.Int64(r.Cpu.Quota)
+	cpu.Period = nri.UInt64(r.Cpu.Period)
+	mem.Limit = nri.Int64(r.Memory.Limit)
+	mem.Swap = nri.Int64(r.Memory.Swap)
+
+	return true
+}
+
+func (c *container) CommitResourceUpdates() {
+	if c.ResourceUpdates != nil {
+		c.Requirements = *c.ResourceUpdates
+		c.ResourceUpdates = nil
+	}
+	c.beforeUpdate = nil
+}
+
+func (c *container) DropResourceUpdates() {
+	c.ResourceUpdates = nil
+	if v := c.beforeUpdate; v != nil {
+		cpu, mem := c.Ctr.Linux.Resources.Cpu, c.Ctr.Linux.Resources.Memory
+		cpu.Shares, cpu.Quota, cpu.Period = v.shares, v.quota, v.period
+		mem.Limit, mem.Swap = v.limit, v.swap
+		c.beforeUpdate = nil
+	}
 }
 
 func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.LinuxResources {
@@ -601,33 +660,33 @@ func mergeNRIResources(u *nri.LinuxResources, orig *nri.LinuxResources) *nri.Lin
 	if u.Cpu == nil {
 		u.Cpu = &nri.LinuxCPU{}
 	}
-	if orig.Cpu != nil {
+	if oc := orig.GetCpu(); oc != nil {
 		if u.Cpu.GetShares().GetValue() == 0 {
-			u.Cpu.Shares = nri.UInt64(orig.Cpu.Shares)
+			u.Cpu.Shares = nri.UInt64(oc.Shares)
 		}
 		if u.Cpu.GetQuota().GetValue() == 0 {
-			u.Cpu.Quota = nri.Int64(orig.Cpu.Quota)
+			u.Cpu.Quota = nri.Int64(oc.Quota)
 		}
 		if u.Cpu.GetPeriod().GetValue() == 0 {
-			u.Cpu.Period = nri.UInt64(orig.Cpu.Period)
+			u.Cpu.Period = nri.UInt64(oc.Period)
 		}
 		if u.Cpu.Cpus == "" {
-			u.Cpu.Cpus = orig.Cpu.Cpus
+			u.Cpu.Cpus = oc.Cpus
 		}
 		if u.Cpu.Mems == "" {
-			u.Cpu.Mems = orig.Cpu.Mems
+			u.Cpu.Mems = oc.Mems
 		}
 	}
 
 	if u.Memory == nil {
 		u.Memory = &nri.LinuxMemory{}
 	}
-	if orig.Memory != nil {
+	if om := orig.GetMemory(); om != nil {
 		if u.Memory.GetLimit().GetValue() == 0 {
-			u.Memory.Limit = nri.Int64(orig.Memory.Limit)
+			u.Memory.Limit = nri.Int64(om.Limit)
 		}
 		if u.Memory.GetSwap().GetValue() == 0 {
-			u.Memory.Swap = nri.Int64(orig.Memory.Swap)
+			u.Memory.Swap = nri.Int64(om.Swap)
 		}
 	}
 
